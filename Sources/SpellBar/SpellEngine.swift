@@ -33,6 +33,76 @@ public struct WordAnalysis: Equatable, Sendable {
 
 public final class SpellEngine {
     public static let shared = SpellEngine()
+    public static let defaultIgnoreTTL: TimeInterval = 12 * 60 * 60 // 12 hours
+
+    /// Per-app session ignore table: `appScope (bundleID) -> [lowercasedWord: expiresAt]`.
+    private var scopedIgnoredWords: [String: [String: Date]] = [:]
+
+    /// All currently active (non-expired) ignored words across apps.
+    public var sessionIgnoredWords: Set<String> {
+        let now = Date()
+        var active = Set<String>()
+        for words in scopedIgnoredWords.values {
+            for (word, expiry) in words where expiry > now {
+                active.insert(word)
+            }
+        }
+        return active
+    }
+
+    @MainActor
+    public func ignoreForSession(
+        _ word: String,
+        appScope: String = "global",
+        ttl: TimeInterval = SpellEngine.defaultIgnoreTTL,
+        now: Date = Date()
+    ) {
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        scopedIgnoredWords[appScope, default: [:]][trimmed.lowercased()] = now.addingTimeInterval(ttl)
+    }
+
+    @MainActor
+    public func learnWord(_ word: String, appScope: String = "global", now: Date = Date()) {
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        scopedIgnoredWords[appScope, default: [:]][trimmed.lowercased()] = now.addingTimeInterval(Self.defaultIgnoreTTL)
+        NSSpellChecker.shared.learnWord(trimmed)
+    }
+
+    public func isIgnoredInSession(_ word: String, appScope: String = "global", now: Date = Date()) -> Bool {
+        let key = word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return false }
+        guard let expiry = scopedIgnoredWords[appScope]?[key] else { return false }
+        if expiry > now {
+            return true
+        }
+        scopedIgnoredWords[appScope]?.removeValue(forKey: key)
+        if scopedIgnoredWords[appScope]?.isEmpty == true {
+            scopedIgnoredWords.removeValue(forKey: appScope)
+        }
+        return false
+    }
+
+    public func pruneExpiredIgnores(now: Date = Date()) {
+        for (scope, words) in scopedIgnoredWords {
+            let valid = words.filter { $0.value > now }
+            if valid.isEmpty {
+                scopedIgnoredWords.removeValue(forKey: scope)
+            } else {
+                scopedIgnoredWords[scope] = valid
+            }
+        }
+    }
+
+    @MainActor
+    public func clearSessionIgnoredWords(appScope: String? = nil) {
+        if let scope = appScope {
+            scopedIgnoredWords.removeValue(forKey: scope)
+        } else {
+            scopedIgnoredWords.removeAll()
+        }
+    }
 
     private let commonTypos: [String: String] = [
         "teh": "the",
@@ -177,10 +247,17 @@ public final class SpellEngine {
         return (leading, core, trailing)
     }
 
-    /// Analyzes a raw word selection and produces ranked spelling suggestions.
+    /// Analyzes a raw word or phrase selection and produces ranked spelling/grammar suggestions.
     /// If multiple words were accidentally selected, automatically isolates the misspelled word.
+    /// When no individual word is misspelled (e.g. a macOS grammar selection like `"some thing"`),
+    /// evaluates contextual `NSSpellChecker` grammar corrections and split-compound fallbacks.
     @MainActor
-    public func analyze(_ rawText: String, maxSuggestions: Int = 5) -> WordAnalysis {
+    public func analyze(
+        _ rawText: String,
+        context: String? = nil,
+        selectedRangeInContext: NSRange? = nil,
+        maxSuggestions: Int = 5
+    ) -> WordAnalysis {
         let ranges = wordRanges(in: rawText)
         guard !ranges.isEmpty else {
             return WordAnalysis(
@@ -196,18 +273,93 @@ public final class SpellEngine {
         let checker = NSSpellChecker.shared
         let language = checker.language()
 
-        // Scan words from right to left to find the misspelled token
-        var chosenRange = ranges.last!
+        // Scan words from right to left to find a misspelled single token
+        var misspelledTokenRange: Range<String.Index>?
         for r in ranges.reversed() {
             let token = String(rawText[r])
             let lowered = token.lowercased()
             let miss = checker.checkSpelling(of: token, startingAt: 0, language: language, wrap: false, inSpellDocumentWithTag: 0, wordCount: nil)
             if miss.location != NSNotFound || commonTypos[lowered] != nil {
-                chosenRange = r
+                misspelledTokenRange = r
                 break
             }
         }
 
+        // If no individual token is misspelled, check for a contextual grammar correction
+        // (e.g. "some thing" -> "something", "a apple" -> "an apple", "their" -> "they're")
+        // or a two-word split compound when surrounding context is unavailable.
+        if misspelledTokenRange == nil {
+            let phraseRange = ranges.first!.lowerBound..<ranges.last!.upperBound
+            let phraseLeading = String(rawText[..<phraseRange.lowerBound])
+            let corePhrase = String(rawText[phraseRange])
+            let phraseTrailing = String(rawText[phraseRange.upperBound...])
+
+            if let context = context,
+               let selRange = selectedRangeInContext,
+               selRange.location != NSNotFound,
+               selRange.length > 0 {
+                let grammarSuggestions = grammarCorrections(
+                    in: context,
+                    selectedRange: selRange,
+                    corePhrase: corePhrase,
+                    checker: checker,
+                    maxSuggestions: maxSuggestions
+                )
+                if !grammarSuggestions.isEmpty {
+                    return WordAnalysis(
+                        originalRaw: rawText,
+                        leadingTrivia: phraseLeading,
+                        coreWord: corePhrase,
+                        trailingTrivia: phraseTrailing,
+                        isMisspelled: true,
+                        suggestions: grammarSuggestions
+                    )
+                }
+            }
+
+            if ranges.count == 2 {
+                let between = rawText[ranges[0].upperBound..<ranges[1].lowerBound]
+                if !between.isEmpty && between.allSatisfy({ $0.isWhitespace }) {
+                    let w1 = String(rawText[ranges[0]])
+                    let w2 = String(rawText[ranges[1]])
+                    let joinedLower = (w1 + w2).lowercased()
+                    let joinedCheck = checker.checkSpelling(
+                        of: joinedLower,
+                        startingAt: 0,
+                        language: language,
+                        wrap: false,
+                        inSpellDocumentWithTag: 0,
+                        wordCount: nil
+                    )
+                    if joinedCheck.location == NSNotFound {
+                        let cased = applyCasing(of: w1, to: joinedLower)
+                        return WordAnalysis(
+                            originalRaw: rawText,
+                            leadingTrivia: phraseLeading,
+                            coreWord: corePhrase,
+                            trailingTrivia: phraseTrailing,
+                            isMisspelled: true,
+                            suggestions: [cased]
+                        )
+                    }
+                }
+            }
+
+            // Multi-word selection with no spelling or grammar issues: don't fall back to
+            // bogus single-word spelling guesses for the final word (e.g. "thing" -> "think").
+            if ranges.count > 1 {
+                return WordAnalysis(
+                    originalRaw: rawText,
+                    leadingTrivia: phraseLeading,
+                    coreWord: corePhrase,
+                    trailingTrivia: phraseTrailing,
+                    isMisspelled: false,
+                    suggestions: []
+                )
+            }
+        }
+
+        let chosenRange = misspelledTokenRange ?? ranges.last!
         let leading = String(rawText[..<chosenRange.lowerBound])
         let word = String(rawText[chosenRange])
         let trailing = String(rawText[chosenRange.upperBound...])
@@ -270,6 +422,69 @@ public final class SpellEngine {
             isMisspelled: isMisspelled,
             suggestions: unique
         )
+    }
+
+    /// Queries `NSSpellChecker`'s grammar engine on `context` and extracts any `NSGrammarCorrections`
+    /// whose `NSGrammarRange` corresponds to `selectedRange`.
+    @MainActor
+    private func grammarCorrections(
+        in context: String,
+        selectedRange: NSRange,
+        corePhrase: String,
+        checker: NSSpellChecker,
+        maxSuggestions: Int
+    ) -> [String] {
+        let nsContext = context as NSString
+        guard selectedRange.location >= 0,
+              NSMaxRange(selectedRange) <= nsContext.length else {
+            return []
+        }
+
+        let results = checker.check(
+            context,
+            range: NSRange(location: 0, length: nsContext.length),
+            types: NSTextCheckingResult.CheckingType.grammar.rawValue,
+            options: nil,
+            inSpellDocumentWithTag: 0,
+            orthography: nil,
+            wordCount: nil
+        )
+
+        var seen = Set<String>()
+        seen.insert(corePhrase.lowercased())
+        var suggestions: [String] = []
+
+        for result in results {
+            guard let details = result.grammarDetails else { continue }
+            for detail in details {
+                guard let rangeVal = detail[NSGrammarRange] as? NSValue else { continue }
+                let gramRange = rangeVal.rangeValue
+                let overlap = NSIntersectionRange(gramRange, selectedRange)
+                guard overlap.length > 0 else { continue }
+                // Require the grammar range to fall within (or match) the selected span
+                guard gramRange.location >= selectedRange.location,
+                      NSMaxRange(gramRange) <= NSMaxRange(selectedRange) else {
+                    continue
+                }
+
+                guard let rawCorrections = detail["NSGrammarCorrections"] as? [String] else { continue }
+                for correction in rawCorrections {
+                    let trimmed = correction.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { continue }
+                    let cased = applyCasing(of: corePhrase, to: trimmed)
+                    let key = cased.lowercased()
+                    if !seen.contains(key) {
+                        seen.insert(key)
+                        suggestions.append(cased)
+                        if suggestions.count >= maxSuggestions {
+                            return suggestions
+                        }
+                    }
+                }
+            }
+        }
+
+        return suggestions
     }
 
     /// Matches the capitalization pattern of `original` onto `replacement`.
@@ -351,8 +566,13 @@ public final class SpellEngine {
 
     /// Determines whether an analyzed word qualifies for unattended batch auto-correction.
     /// Returns the replacement string if safe; nil if it looks like code, an acronym, or an unrecognizable token.
-    public func highConfidenceSuggestion(for analysis: WordAnalysis) -> String? {
+    public func highConfidenceSuggestion(
+        for analysis: WordAnalysis,
+        appScope: String = "global",
+        now: Date = Date()
+    ) -> String? {
         guard analysis.isMisspelled else { return nil }
+        guard !isIgnoredInSession(analysis.coreWord, appScope: appScope, now: now) else { return nil }
         let word = analysis.coreWord
         guard word.count >= 2 else { return nil }
 

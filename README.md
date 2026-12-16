@@ -20,14 +20,18 @@ SpellBar lives in the background with zero idle overhead. When you press **`⌘;
 
 | Shortcut | Action | Description |
 | :--- | :--- | :--- |
-| **`⌘;`** *(1st press)* | **Inspect & Suggest** | Highlights the typo and opens the floating suggestion pill. |
-| **`⌘;`** *(2nd press)* or **`Return`** | **Instant Best Guess** | Replaces the word with the pre-highlighted suggestion. Hold `⌘` and double-tap `;` (`⌘;` → `;`) for rapid one-handed correction. |
-| **`h` / `l`** or **`j` / `k`** | **Home-Row Vim Cycle** | Steps the highlight left or right across suggestions without leaving the home row. |
-| **`Tab`** / **`Shift + Tab`** | **Cycle Suggestions** | Steps the highlight forward or backward through available suggestions. |
+| **`⌘;`** *(1st press)* | **Inspect & Suggest** | Highlights the nearest misspelling or grammar issue (e.g. `some thing` → `something`) and opens the floating suggestion pill. |
+| **`⌘;`** *(2nd press)* or **`Return`** | **Fix & Return** | Replaces the word with the highlighted suggestion and **restores your cursor to where you were typing** (length-adjusted). |
+| **`⇧Return`** | **Fix & Advance** | Replaces the word, adjusts your saved cursor position, and immediately jumps to the next misspelling so you can review a whole section in one pass. |
+| **`e`** | **Custom Edit** | Opens an inline input box inside the pill to type a custom replacement (`⏎` fixes & restores cursor, `⇧⏎` fixes & jumps to next, `Esc` cancels). |
+| **`i`** | **Ignore (Session)** | Ignores the word for the current app (auto-expires after 12 hours) and jumps to the next misspelling. Also skipped by `⌘⇧;` batch auto-fix. |
+| **`a`** | **Learn Word** | Permanently adds the word to macOS's `LocalDictionary` (honored by native apps and Chrome) and jumps to the next misspelling. |
+| **`h` / `l`** or **`j` / `k`** | **Home-Row Vim Cycle** | Steps the highlight left or right across suggestions—or across `Edit`, `Ignore`, `Learn`, and `Next` when no suggestions exist. |
+| **`Tab`** / **`Shift + Tab`** | **Cycle Options** | Steps the highlight forward or backward through suggestions (or no-suggestion action pills). |
 | **`1` – `5`** | **Direct Pick** | Instantly commits suggestion `#1` through `#5`. |
 | **`n`** or **`⌘'`** | **Next Error** | Skips the current word, jumps to the **next** red-squiggly typo in the field, and updates suggestions in place. |
-| **`Esc`** | **Dismiss** | Closes the floating bar, collapses the text selection to the right edge, and resumes normal typing. |
-| **`⌘⇧;`** | **Batch Auto-Fix** | Scans the active field and auto-replaces all safe, unambiguous high-confidence typos in a single keystroke, displaying a brief summary toast with a `⌘Z Undo` hint. Ignores code, camelCase, flags, and ambiguous ties. |
+| **`Esc`** | **Dismiss** | Closes the floating bar and **restores your cursor to its original position** before SpellBar was activated. |
+| **`⌘⇧;`** | **Batch Auto-Fix** | Scans the active field and auto-replaces all safe, unambiguous high-confidence typos in a single keystroke, displaying a brief summary toast with a `⌘Z Undo` hint. Ignores code, camelCase, flags, session-ignored words, and ambiguous ties. |
 
 ---
 
@@ -57,7 +61,9 @@ Google's AI predictive drafting continues working via `Tab`, while SpellBar hand
 
 ## Architecture & Performance
 
-- **Zero Typing Latency**: Unlike many accessibility tools, SpellBar has **zero global keystroke taps** while idle. It registers standard passive Carbon hotkeys with WindowServer, sleeping at `0.0%` CPU until invoked.
+- **Zero Typing Latency**: Unlike many accessibility tools, SpellBar has **zero global keystroke taps** while idle. It registers standard passive Carbon hotkeys with WindowServer, sleeping at `0.0%` CPU until invoked. While the review pill is open, a temporary modal key-swallow tap prevents stray keystrokes from accidentally overwriting the highlighted word in the underlying app.
+- **Caret Preservation**: SpellBar snapshots your original caret position (`kAXSelectedTextRangeAttribute` / `AXSelectedTextMarkerRange`) before highlighting a misspelling and restores it—adjusted for any replacement length delta—when you commit a fix or dismiss with `Esc`.
+- **Contextual Grammar & Split-Compound Support**: When macOS selects a multi-word grammar issue (such as `some thing`), SpellBar reads a bounded paragraph window around the selection and queries `NSSpellChecker` grammar corrections (with a split-compound fallback) instead of suggesting unrelated single-word edits.
 - **No Screen-Reader Lag**: SpellBar never sets `AXEnhancedUserInterface = true`, avoiding the heavy DOM synchronization that causes browser compose inputs to stutter.
 - **Accurate Screen Anchoring**: In web fields where standard range bounds return `(0, 0)`, SpellBar queries WebKit/Blink's `AXSelectedTextMarkerRange` → `AXBoundsForTextMarkerRange` to position the floating pill directly below the highlighted word.
 - **Clipboard Preservation**: Replacements use an atomic pasteboard snapshot and restore pass, ensuring your existing clipboard history remains untouched.

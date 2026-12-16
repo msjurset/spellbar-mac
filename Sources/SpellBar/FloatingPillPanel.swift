@@ -1,8 +1,9 @@
 import AppKit
 import SwiftUI
 
-public final class FloatingPillPanel: NSPanel {
+public final class FloatingPillPanel: NSPanel, NSWindowDelegate {
     private let hostingView: NSHostingView<SpellBarView>
+    public var allowsKeyFocus: Bool = false
 
     public init(state: SpellBarState) {
         self.hostingView = NSHostingView(rootView: SpellBarView(state: state))
@@ -22,17 +23,48 @@ public final class FloatingPillPanel: NSPanel {
         self.hasShadow = false
         self.hidesOnDeactivate = false
         self.isMovableByWindowBackground = true
+        self.delegate = self
 
         hostingView.frame = self.contentView?.bounds ?? .zero
         hostingView.autoresizingMask = [.width, .height]
         self.contentView = hostingView
     }
 
-    public override var canBecomeKey: Bool { false }
+    public override var canBecomeKey: Bool { allowsKeyFocus }
     public override var canBecomeMain: Bool { false }
+
+    public func windowWillReturnFieldEditor(_ sender: NSWindow, to client: Any?) -> Any? {
+        if client is NSTextField || client is NSTextFieldCell {
+            configureNoAutoFillEditor(sharedSpellBarFieldEditor)
+            return sharedSpellBarFieldEditor
+        }
+        return nil
+    }
 
     /// Sizes the panel to fit the SwiftUI view and positions it near `anchorPoint` (AppKit bottom-left screen coordinates).
     public func show(near anchorPoint: NSPoint) {
+        allowsKeyFocus = false
+        layoutAndPosition(near: anchorPoint)
+        orderFrontRegardless()
+    }
+
+    /// Shows the panel in key-focusable edit mode and activates SpellBar briefly so the inline
+    /// `NoAutoFillTextField` reliably receives keyboard input instead of leaking keystrokes to the target app.
+    public func beginKeyEdit(near anchorPoint: NSPoint) {
+        allowsKeyFocus = true
+        layoutAndPosition(near: anchorPoint)
+        NSApp.activate(ignoringOtherApps: true)
+        makeKeyAndOrderFront(nil)
+    }
+
+    /// Releases key focus cleanly so keyboard input immediately returns to the underlying target app.
+    public func endKeyEdit() {
+        allowsKeyFocus = false
+        makeFirstResponder(nil)
+        resignKey()
+    }
+
+    private func layoutAndPosition(near anchorPoint: NSPoint) {
         hostingView.layoutSubtreeIfNeeded()
         let fitting = hostingView.fittingSize
         let width = max(260, fitting.width)
@@ -56,6 +88,5 @@ public final class FloatingPillPanel: NSPanel {
         y = max(visible.minY + 12, min(y, visible.maxY - height - 12))
 
         setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
-        orderFrontRegardless()
     }
 }

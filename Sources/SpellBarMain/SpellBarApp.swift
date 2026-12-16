@@ -5,6 +5,59 @@ import SwiftUI
 
 private let hotKeySignature: OSType = 0x53504C42 // 'SPLB'
 
+private let modalPassThroughKeyCodes: Set<Int> = [
+    kVK_Tab,
+    kVK_Return,
+    kVK_ANSI_KeypadEnter,
+    kVK_DownArrow,
+    kVK_UpArrow,
+    kVK_LeftArrow,
+    kVK_RightArrow,
+    kVK_Escape,
+    kVK_ANSI_N,
+    kVK_ANSI_Quote,
+    kVK_ANSI_1,
+    kVK_ANSI_2,
+    kVK_ANSI_3,
+    kVK_ANSI_4,
+    kVK_ANSI_5,
+    kVK_ANSI_Semicolon,
+    kVK_ANSI_H,
+    kVK_ANSI_L,
+    kVK_ANSI_J,
+    kVK_ANSI_K,
+    kVK_ANSI_I,
+    kVK_ANSI_A,
+    kVK_ANSI_E
+]
+
+private func modalKeySwallowTapCallback(
+    proxy: CGEventTapProxy,
+    type: CGEventType,
+    event: CGEvent,
+    refcon: UnsafeMutableRawPointer?
+) -> Unmanaged<CGEvent>? {
+    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        if let tap = SpellBarController.sharedKeySwallowTap {
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+        return Unmanaged.passUnretained(event)
+    }
+    guard type == .keyDown else {
+        return Unmanaged.passUnretained(event)
+    }
+    let flags = event.flags
+    if flags.contains(.maskCommand) || flags.contains(.maskControl) || flags.contains(.maskAlternate) {
+        return Unmanaged.passUnretained(event)
+    }
+    let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
+    if modalPassThroughKeyCodes.contains(keyCode) {
+        return Unmanaged.passUnretained(event)
+    }
+    // Swallow stray typing keys while the modal pill is open so they never overwrite the highlighted word
+    return nil
+}
+
 private func carbonHotKeyHandler(
     _ nextHandler: EventHandlerCallRef?,
     _ event: EventRef?,
@@ -89,6 +142,7 @@ enum LaunchAgentManager {
 @MainActor
 final class SpellBarController: NSObject {
     static let shared = SpellBarController()
+    nonisolated(unsafe) static var sharedKeySwallowTap: CFMachPort?
 
     private var statusItem: NSStatusItem!
     private let state = SpellBarState()
@@ -97,9 +151,13 @@ final class SpellBarController: NSObject {
     private var primaryHotKeyRef: EventHotKeyRef?   // Cmd + ;
     private var instantHotKeyRef: EventHotKeyRef?   // Cmd + Shift + ;
     private var modalHotKeyRefs: [EventHotKeyRef] = []
+    private var keySwallowRunLoopSource: CFRunLoopSource?
 
     private var targetPID: pid_t = 0
+    private var targetAppScope: String = "global"
     private var currentAnalysis: WordAnalysis?
+    private var savedCaretSnapshot: CaretSnapshot?
+    private var lastAnchor: NSPoint = .zero
     private var hasUncollapsedSpellBarSelection: Bool = false
     private var pillShownAt: TimeInterval = 0
     private var isRunningBatch: Bool = false
@@ -113,6 +171,24 @@ final class SpellBarController: NSObject {
 
         state.onCommitSuggestion = { [weak self] chosen in
             self?.commitReplacement(chosen)
+        }
+        state.onCommitAndAdvance = { [weak self] chosen in
+            self?.commitReplacementAndAdvance(chosen)
+        }
+        state.onStartEdit = { [weak self] word in
+            self?.enterEditMode(for: word)
+        }
+        state.onCommitCustomEdit = { [weak self] typed, advance in
+            self?.finishCustomEdit(typedText: typed, advance: advance)
+        }
+        state.onCancelEdit = { [weak self] in
+            self?.cancelCustomEdit()
+        }
+        state.onIgnoreWord = { [weak self] word in
+            self?.ignoreCurrentWord(word)
+        }
+        state.onLearnWord = { [weak self] word in
+            self?.learnCurrentWord(word)
         }
         state.onNextMisspelled = { [weak self] in
             self?.skipToNextMisspelled()
@@ -137,7 +213,9 @@ final class SpellBarController: NSObject {
         ) { [weak self] note in
             if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
                 Task { @MainActor in
-                    if let self = self, self.panel.isVisible, app.processIdentifier != self.targetPID {
+                    if let self = self, self.panel.isVisible,
+                       app.processIdentifier != self.targetPID,
+                       app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
                         self.dismissPill(collapseSelection: false)
                     }
                 }
@@ -189,15 +267,32 @@ final class SpellBarController: NSObject {
 
         for hint in [
             "  ⌘; or Return — Accept highlighted fix",
+            "  ⇧Return — Fix & jump to next misspelling",
+            "  e — Type custom replacement",
             "  h / l (or Tab / Arrows) — Cycle suggestions",
             "  1–5 — Pick suggestion by number",
+            "  i — Ignore word for this session",
+            "  a — Learn word (add to dictionary)",
             "  n or ⌘' — Jump to next red squiggly",
             "  ⌘⇧; — Batch auto-fix all safe typos",
-            "  Esc — Dismiss"
+            "  Esc — Dismiss & restore cursor"
         ] {
             let item = NSMenuItem(title: hint, action: nil, keyEquivalent: "")
             item.isEnabled = false
             menu.addItem(item)
+        }
+
+        SpellEngine.shared.pruneExpiredIgnores()
+        let ignoredCount = SpellEngine.shared.sessionIgnoredWords.count
+        if ignoredCount > 0 {
+            menu.addItem(.separator())
+            let clearIgnoredItem = NSMenuItem(
+                title: "Clear Session Ignored Words (\(ignoredCount))",
+                action: #selector(clearSessionIgnoredWords),
+                keyEquivalent: ""
+            )
+            clearIgnoredItem.target = self
+            menu.addItem(clearIgnoredItem)
         }
 
         menu.addItem(.separator())
@@ -234,6 +329,11 @@ final class SpellBarController: NSObject {
 
     @objc private func toggleLaunchAtLogin() {
         LaunchAgentManager.setEnabled(!LaunchAgentManager.isEnabled)
+        rebuildMenu()
+    }
+
+    @objc private func clearSessionIgnoredWords() {
+        SpellEngine.shared.clearSessionIgnoredWords()
         rebuildMenu()
     }
 
@@ -335,7 +435,12 @@ final class SpellBarController: NSObject {
             (26, kVK_ANSI_L, 0),
             (27, kVK_ANSI_H, 0),
             (28, kVK_ANSI_J, 0),
-            (29, kVK_ANSI_K, 0)
+            (29, kVK_ANSI_K, 0),
+            (30, kVK_Return, shiftKey),
+            (31, kVK_ANSI_KeypadEnter, shiftKey),
+            (32, kVK_ANSI_I, 0),
+            (33, kVK_ANSI_A, 0),
+            (34, kVK_ANSI_E, 0)
         ]
 
         for (id, keyCode, mods) in bindings {
@@ -399,6 +504,14 @@ final class SpellBarController: NSObject {
             skipToNextMisspelled()
         case 21...25:
             state.commitIndex(Int(id - 21))
+        case 30, 31:
+            state.commitActiveAndAdvance()
+        case 32:
+            state.ignoreCurrent()
+        case 33:
+            state.learnCurrent()
+        case 34:
+            state.startEditCurrent()
         default:
             break
         }
@@ -412,6 +525,7 @@ final class SpellBarController: NSObject {
 
         guard let frontApp = NSWorkspace.shared.frontmostApplication else { return }
         targetPID = frontApp.processIdentifier
+        targetAppScope = frontApp.bundleIdentifier ?? "pid-\(frontApp.processIdentifier)"
 
         guard AccessibilityBridge.shared.isTrusted else {
             _ = AccessibilityBridge.shared.promptForTrustIfNeeded()
@@ -423,14 +537,22 @@ final class SpellBarController: NSObject {
             return
         }
 
-        let selected = AccessibilityBridge.shared.selectMisspelledOrCurrentWord(
+        savedCaretSnapshot = AccessibilityBridge.shared.captureCaretSnapshot(in: targetPID)
+
+        let rawSelected = AccessibilityBridge.shared.selectMisspelledOrCurrentWord(
             in: targetPID,
             hadActiveSelectionFromSpellBar: hasUncollapsedSpellBarSelection,
             temporarilyBypassHotkey: { [weak self] work in
                 self?.temporarilyBypassPrimaryHotKey(work)
             }
         )
+        let selected = skipIgnoredWordsIfNeeded(initialSelection: rawSelected, from: targetPID)
         hasUncollapsedSpellBarSelection = (selected != nil)
+
+        if selected == nil, let snapshot = savedCaretSnapshot {
+            _ = AccessibilityBridge.shared.restoreCaretSnapshot(snapshot, replacedRange: nil, replacement: "")
+            savedCaretSnapshot = nil
+        }
 
         presentAnalysis(for: selected)
     }
@@ -444,6 +566,7 @@ final class SpellBarController: NSObject {
         }
         isRunningBatch = true
         targetPID = frontApp.processIdentifier
+        targetAppScope = frontApp.bundleIdentifier ?? "pid-\(frontApp.processIdentifier)"
         dismissPill(collapseSelection: false)
         unregisterPrimaryHotKeys()
 
@@ -474,11 +597,16 @@ final class SpellBarController: NSObject {
                 break
             }
 
-            let analysis = SpellEngine.shared.analyze(raw)
+            let selCtx = AccessibilityBridge.shared.readSelectionContext(in: targetPID, expectedSelection: raw)
+            let analysis = SpellEngine.shared.analyze(
+                raw,
+                context: selCtx?.text,
+                selectedRangeInContext: selCtx?.selectedRange
+            )
             let coreLower = analysis.coreWord.lowercased()
             guard !coreLower.isEmpty else { break }
 
-            if let safeFix = SpellEngine.shared.highConfidenceSuggestion(for: analysis) {
+            if let safeFix = SpellEngine.shared.highConfidenceSuggestion(for: analysis, appScope: targetAppScope) {
                 let finalReplacement = analysis.formattedReplacement(using: safeFix)
                 AccessibilityBridge.shared.replaceSelectionAndWait(
                     with: finalReplacement,
@@ -550,15 +678,147 @@ final class SpellBarController: NSObject {
 
     private func skipToNextMisspelled() {
         guard targetPID != 0 else { return }
-        let selected = AccessibilityBridge.shared.advanceToNextMisspelledWord(
+        let rawSelected = AccessibilityBridge.shared.advanceToNextMisspelledWord(
             in: targetPID,
             collapseCurrentSelectionFirst: true,
             temporarilyBypassHotkey: { [weak self] work in
                 self?.temporarilyBypassPrimaryHotKey(work)
             }
         )
+        let selected = skipIgnoredWordsIfNeeded(initialSelection: rawSelected, from: targetPID)
         hasUncollapsedSpellBarSelection = (selected != nil)
+        if selected == nil, let snapshot = savedCaretSnapshot {
+            _ = AccessibilityBridge.shared.restoreCaretSnapshot(snapshot, replacedRange: nil, replacement: "")
+            savedCaretSnapshot = nil
+        }
         presentAnalysis(for: selected)
+    }
+
+    private func skipIgnoredWordsIfNeeded(initialSelection: String?, from pid: pid_t) -> String? {
+        var current = initialSelection
+        var visitedSignatures = Set<String>()
+        let maxSkips = 12
+
+        for _ in 0..<maxSkips {
+            guard let raw = current,
+                  !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            let selCtx = AccessibilityBridge.shared.readSelectionContext(in: pid, expectedSelection: raw)
+            let analysis = SpellEngine.shared.analyze(
+                raw,
+                context: selCtx?.text,
+                selectedRangeInContext: selCtx?.selectedRange
+            )
+            let coreLower = analysis.coreWord.lowercased()
+            if coreLower.isEmpty || !SpellEngine.shared.isIgnoredInSession(coreLower, appScope: targetAppScope) {
+                return raw
+            }
+
+            let rangeLoc = AccessibilityBridge.shared.readSelectedTextRange(in: pid)?.location ?? -1
+            let sig = "\(rangeLoc):\(coreLower)"
+            if visitedSignatures.contains(sig) {
+                return nil
+            }
+            visitedSignatures.insert(sig)
+
+            current = AccessibilityBridge.shared.advanceToNextMisspelledWord(
+                in: pid,
+                collapseCurrentSelectionFirst: true,
+                temporarilyBypassHotkey: { [weak self] work in
+                    self?.temporarilyBypassPrimaryHotKey(work)
+                }
+            )
+        }
+        return nil
+    }
+
+    private func commitReplacementAndAdvance(_ chosenSuggestion: String) {
+        guard targetPID != 0 else { return }
+        let analysis = currentAnalysis
+        let replacedRange = AccessibilityBridge.shared.readSelectedTextRange(in: targetPID)
+
+        let finalReplacement: String
+        if let analysis = analysis {
+            finalReplacement = analysis.formattedReplacement(using: chosenSuggestion)
+        } else {
+            finalReplacement = chosenSuggestion
+        }
+
+        // Keep original caret snapshot adjusted for this fix's length delta
+        savedCaretSnapshot = savedCaretSnapshot?.adjustingTextRange(
+            replacedRange: replacedRange,
+            replacementUTF16Length: finalReplacement.utf16.count
+        )
+
+        let savedPb = AccessibilityBridge.shared.snapshotPasteboard()
+        AccessibilityBridge.shared.replaceSelectionAndWait(
+            with: finalReplacement,
+            previousSelection: analysis?.originalRaw ?? "",
+            in: targetPID
+        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+            AccessibilityBridge.shared.restorePasteboard(from: savedPb)
+        }
+
+        // Immediately jump to the next non-ignored misspelled word
+        let rawNext = AccessibilityBridge.shared.advanceToNextMisspelledWord(
+            in: targetPID,
+            collapseCurrentSelectionFirst: false,
+            temporarilyBypassHotkey: { [weak self] work in
+                self?.temporarilyBypassPrimaryHotKey(work)
+            }
+        )
+        let nextSelected = skipIgnoredWordsIfNeeded(initialSelection: rawNext, from: targetPID)
+        hasUncollapsedSpellBarSelection = (nextSelected != nil)
+
+        if let next = nextSelected {
+            presentAnalysis(for: next)
+        } else {
+            if let snapshot = savedCaretSnapshot {
+                _ = AccessibilityBridge.shared.restoreCaretSnapshot(snapshot, replacedRange: nil, replacement: "")
+                savedCaretSnapshot = nil
+            }
+            presentAnalysis(for: nil)
+        }
+    }
+
+    private func ignoreCurrentWord(_ word: String) {
+        SpellEngine.shared.ignoreForSession(word, appScope: targetAppScope)
+        rebuildMenu()
+        advanceAfterIgnoringOrLearning()
+    }
+
+    private func learnCurrentWord(_ word: String) {
+        SpellEngine.shared.learnWord(word, appScope: targetAppScope)
+        rebuildMenu()
+        advanceAfterIgnoringOrLearning()
+    }
+
+    private func advanceAfterIgnoringOrLearning() {
+        guard targetPID != 0 else {
+            dismissPill(collapseSelection: true)
+            return
+        }
+        let rawNext = AccessibilityBridge.shared.advanceToNextMisspelledWord(
+            in: targetPID,
+            collapseCurrentSelectionFirst: true,
+            temporarilyBypassHotkey: { [weak self] work in
+                self?.temporarilyBypassPrimaryHotKey(work)
+            }
+        )
+        let nextSelected = skipIgnoredWordsIfNeeded(initialSelection: rawNext, from: targetPID)
+        hasUncollapsedSpellBarSelection = (nextSelected != nil)
+
+        if let next = nextSelected {
+            presentAnalysis(for: next)
+        } else {
+            if let snapshot = savedCaretSnapshot {
+                _ = AccessibilityBridge.shared.restoreCaretSnapshot(snapshot, replacedRange: nil, replacement: "")
+                savedCaretSnapshot = nil
+            }
+            presentAnalysis(for: nil)
+        }
     }
 
     private func presentAnalysis(for rawSelected: String?) {
@@ -566,6 +826,7 @@ final class SpellBarController: NSObject {
         autoDismissWorkItem = nil
 
         let anchor = AccessibilityBridge.shared.locateSelectionAnchor(for: targetPID)
+        lastAnchor = anchor
 
         guard let raw = rawSelected, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             state.mode = .cleanWord("")
@@ -577,7 +838,12 @@ final class SpellBarController: NSObject {
             return
         }
 
-        let analysis = SpellEngine.shared.analyze(raw)
+        let selCtx = AccessibilityBridge.shared.readSelectionContext(in: targetPID, expectedSelection: raw)
+        let analysis = SpellEngine.shared.analyze(
+            raw,
+            context: selCtx?.text,
+            selectedRangeInContext: selCtx?.selectedRange
+        )
         currentAnalysis = analysis
 
         if !analysis.suggestions.isEmpty {
@@ -588,17 +854,22 @@ final class SpellBarController: NSObject {
             panel.show(near: anchor)
             installOutsideMonitors()
         } else {
-            state.mode = .cleanWord(analysis.coreWord)
+            state.activeIndex = 0
+            state.mode = .cleanWord(analysis.coreWord, isMisspelled: analysis.isMisspelled)
             pillShownAt = CACurrentMediaTime()
             registerModalHotKeys()
             panel.show(near: anchor)
             installOutsideMonitors()
-            scheduleAutoDismiss(after: 3.0)
+            if !analysis.isMisspelled {
+                scheduleAutoDismiss(after: 3.0)
+            }
         }
     }
 
     private func commitReplacement(_ chosenSuggestion: String) {
         let analysis = currentAnalysis
+        let caretSnapshot = savedCaretSnapshot
+        let replacedRange = AccessibilityBridge.shared.readSelectedTextRange(in: targetPID)
         hasUncollapsedSpellBarSelection = false
         dismissPill(collapseSelection: false)
 
@@ -609,7 +880,70 @@ final class SpellBarController: NSObject {
             finalReplacement = chosenSuggestion
         }
 
-        AccessibilityBridge.shared.replaceSelection(with: finalReplacement, in: targetPID)
+        AccessibilityBridge.shared.replaceSelection(
+            with: finalReplacement,
+            in: targetPID,
+            previousSelection: analysis?.originalRaw,
+            restoreCaret: caretSnapshot,
+            replacedRange: replacedRange
+        )
+    }
+
+    private func enterEditMode(for word: String) {
+        autoDismissWorkItem?.cancel()
+        autoDismissWorkItem = nil
+        unregisterModalHotKeys()
+        removeKeySwallowTap()
+        if let m = outsideKeyMonitor {
+            NSEvent.removeMonitor(m)
+            outsideKeyMonitor = nil
+        }
+
+        state.editText = ""
+        state.mode = .editing(originalWord: word)
+        pillShownAt = CACurrentMediaTime()
+        panel.beginKeyEdit(near: lastAnchor)
+    }
+
+    private func finishCustomEdit(typedText: String, advance: Bool) {
+        let trimmed = typedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        panel.endKeyEdit()
+        panel.orderOut(nil)
+        ensureTargetAppFrontmostAndRun { [weak self] in
+            guard let self = self else { return }
+            if trimmed.isEmpty {
+                if advance {
+                    self.skipToNextMisspelled()
+                } else {
+                    self.dismissPill(collapseSelection: true)
+                }
+            } else if advance {
+                self.commitReplacementAndAdvance(trimmed)
+            } else {
+                self.commitReplacement(trimmed)
+            }
+        }
+    }
+
+    private func cancelCustomEdit() {
+        panel.endKeyEdit()
+        panel.orderOut(nil)
+        ensureTargetAppFrontmostAndRun { [weak self] in
+            self?.dismissPill(collapseSelection: true)
+        }
+    }
+
+    private func ensureTargetAppFrontmostAndRun(_ work: @escaping @MainActor () -> Void) {
+        let isFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == targetPID
+        if !isFrontmost, targetPID != 0 {
+            NSRunningApplication(processIdentifier: targetPID)?.activate()
+        }
+        let delay: TimeInterval = isFrontmost ? 0.02 : 0.08
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            Task { @MainActor in
+                work()
+            }
+        }
     }
 
     func dismissPill(collapseSelection: Bool = false) {
@@ -619,11 +953,18 @@ final class SpellBarController: NSObject {
         removeOutsideMonitors()
         state.mode = .hidden
         currentAnalysis = nil
+        let caretToRestore = savedCaretSnapshot
+        savedCaretSnapshot = nil
+        panel.endKeyEdit()
         panel.orderOut(nil)
 
         if collapseSelection && hasUncollapsedSpellBarSelection {
-            AccessibilityBridge.shared.collapseSelectionToRightEdge()
             hasUncollapsedSpellBarSelection = false
+            if let snapshot = caretToRestore,
+               AccessibilityBridge.shared.restoreCaretSnapshot(snapshot, replacedRange: nil, replacement: "") {
+                return
+            }
+            AccessibilityBridge.shared.collapseSelectionToRightEdge()
         }
     }
 
@@ -644,52 +985,59 @@ final class SpellBarController: NSObject {
                 self?.dismissPill(collapseSelection: false)
             }
         }
-        outsideKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
-            let keyCode = Int(event.keyCode)
-            let modalKeyCodes: Set<Int> = [
-                kVK_Tab,
-                kVK_Return,
-                kVK_ANSI_KeypadEnter,
-                kVK_DownArrow,
-                kVK_UpArrow,
-                kVK_LeftArrow,
-                kVK_RightArrow,
-                kVK_Escape,
-                kVK_ANSI_N,
-                kVK_ANSI_Quote,
-                kVK_ANSI_1,
-                kVK_ANSI_2,
-                kVK_ANSI_3,
-                kVK_ANSI_4,
-                kVK_ANSI_5,
-                kVK_ANSI_Semicolon,
-                kVK_ANSI_H,
-                kVK_ANSI_L,
-                kVK_ANSI_J,
-                kVK_ANSI_K
-            ]
-            Task { @MainActor in
-                guard let self = self,
-                      !self.isRunningBatch,
-                      CACurrentMediaTime() - self.pillShownAt > 0.20,
-                      CACurrentMediaTime() - self.batchFinishedAt > 0.40 else { return }
 
-                if case .batchResult = self.state.mode {
+        // Only allow typing to dismiss passive batch-result toasts; while a misspelled word is
+        // highlighted in modal review (.suggestions / .cleanWord), swallow stray keys so typing
+        // never accidentally overwrites the highlighted word in the underlying app.
+        if case .batchResult = state.mode {
+            outsideKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self = self,
+                          !self.isRunningBatch,
+                          CACurrentMediaTime() - self.pillShownAt > 0.20,
+                          CACurrentMediaTime() - self.batchFinishedAt > 0.40 else { return }
                     self.hasUncollapsedSpellBarSelection = false
                     self.dismissPill(collapseSelection: false)
-                    return
                 }
-
-                if modalKeyCodes.contains(keyCode) {
-                    return
-                }
-                self.hasUncollapsedSpellBarSelection = false
-                self.dismissPill(collapseSelection: false)
             }
+        } else {
+            installKeySwallowTap()
+        }
+    }
+
+    private func installKeySwallowTap() {
+        removeKeySwallowTap()
+        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue)
+        if let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: modalKeySwallowTapCallback,
+            userInfo: nil
+        ) {
+            Self.sharedKeySwallowTap = tap
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            keySwallowRunLoopSource = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+    }
+
+    private func removeKeySwallowTap() {
+        if let tap = Self.sharedKeySwallowTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+            CFMachPortInvalidate(tap)
+            Self.sharedKeySwallowTap = nil
+        }
+        if let source = keySwallowRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            keySwallowRunLoopSource = nil
         }
     }
 
     private func removeOutsideMonitors() {
+        removeKeySwallowTap()
         if let m = outsideClickMonitor {
             NSEvent.removeMonitor(m)
             outsideClickMonitor = nil
@@ -705,6 +1053,21 @@ final class SpellBarController: NSObject {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let prefs = UserDefaults.standard
+        for key in [
+            "NSAutomaticTextCompletionEnabled",
+            "NSAutomaticInlinePredictionEnabled",
+            "WebAutomaticTextReplacementEnabled",
+            "NSAllowsCharacterPickerTouchBarItem",
+            "NSAutomaticSpellingCorrectionEnabled",
+            "NSAutomaticTextReplacementEnabled",
+            "NSAutomaticQuoteSubstitutionEnabled",
+            "NSAutomaticDashSubstitutionEnabled",
+            "NSAutomaticDataDetectionEnabled",
+            "NSAutomaticLinkDetectionEnabled"
+        ] {
+            prefs.set(false, forKey: key)
+        }
         Task { @MainActor in
             SpellBarController.shared.setup()
         }

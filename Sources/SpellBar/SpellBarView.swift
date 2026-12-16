@@ -19,13 +19,21 @@ public final class SpellBarState {
         case hidden
         case needsPermission
         case suggestions(WordAnalysis)
-        case cleanWord(String)
+        case cleanWord(String, isMisspelled: Bool = false)
+        case editing(originalWord: String)
         case batchResult(fixes: [BatchFixSummary], skippedCount: Int = 0)
     }
 
     public var mode: Mode = .hidden
     public var activeIndex: Int = 0
+    public var editText: String = ""
     public var onCommitSuggestion: ((String) -> Void)?
+    public var onCommitAndAdvance: ((String) -> Void)?
+    public var onStartEdit: ((String) -> Void)?
+    public var onCommitCustomEdit: ((String, Bool) -> Void)?
+    public var onCancelEdit: (() -> Void)?
+    public var onIgnoreWord: ((String) -> Void)?
+    public var onLearnWord: ((String) -> Void)?
     public var onNextMisspelled: (() -> Void)?
     public var onDismiss: (() -> Void)?
 
@@ -39,7 +47,15 @@ public final class SpellBarState {
     }
 
     public func advanceHighlight(forward: Bool = true) {
-        let count = currentSuggestions.count
+        let count: Int
+        switch mode {
+        case .suggestions(let analysis):
+            count = analysis.suggestions.count
+        case .cleanWord(let word, _) where !word.isEmpty:
+            count = 4 // Edit, Ignore, Learn, Next
+        default:
+            count = 0
+        }
         guard count > 0 else { return }
         if forward {
             activeIndex = (activeIndex + 1) % count
@@ -49,12 +65,67 @@ public final class SpellBarState {
     }
 
     public func commitActive() {
+        switch mode {
+        case .suggestions(let analysis):
+            let list = analysis.suggestions
+            guard activeIndex >= 0 && activeIndex < list.count else {
+                onDismiss?()
+                return
+            }
+            onCommitSuggestion?(list[activeIndex])
+        case .cleanWord(let word, _) where !word.isEmpty:
+            switch activeIndex {
+            case 0: startEditCurrent()
+            case 1: ignoreCurrent()
+            case 2: learnCurrent()
+            case 3: onNextMisspelled?()
+            default: startEditCurrent()
+            }
+        default:
+            onDismiss?()
+        }
+    }
+
+    public func commitActiveAndAdvance() {
         let list = currentSuggestions
         guard activeIndex >= 0 && activeIndex < list.count else {
-            onDismiss?()
+            onNextMisspelled?()
             return
         }
-        onCommitSuggestion?(list[activeIndex])
+        onCommitAndAdvance?(list[activeIndex])
+    }
+
+    public func ignoreCurrent() {
+        switch mode {
+        case .suggestions(let analysis) where !analysis.coreWord.isEmpty:
+            onIgnoreWord?(analysis.coreWord)
+        case .cleanWord(let word, _) where !word.isEmpty:
+            onIgnoreWord?(word)
+        default:
+            break
+        }
+    }
+
+    public func learnCurrent() {
+        switch mode {
+        case .suggestions(let analysis) where !analysis.coreWord.isEmpty:
+            onLearnWord?(analysis.coreWord)
+        case .cleanWord(let word, _) where !word.isEmpty:
+            onLearnWord?(word)
+        default:
+            break
+        }
+    }
+
+    public func startEditCurrent() {
+        switch mode {
+        case .suggestions(let analysis) where !analysis.coreWord.isEmpty:
+            onStartEdit?(analysis.coreWord)
+        case .cleanWord(let word, _) where !word.isEmpty:
+            onStartEdit?(word)
+        default:
+            break
+        }
     }
 
     public func commitIndex(_ idx: Int) {
@@ -83,8 +154,11 @@ public struct SpellBarView: View {
             case .suggestions(let analysis):
                 suggestionsView(analysis: analysis)
 
-            case .cleanWord(let word):
-                cleanWordView(word: word)
+            case .cleanWord(let word, let isMisspelled):
+                cleanWordView(word: word, isMisspelled: isMisspelled)
+
+            case .editing(let originalWord):
+                editingView(originalWord: originalWord)
 
             case .batchResult(let fixes, let skippedCount):
                 batchResultView(fixes: fixes, skippedCount: skippedCount)
@@ -165,7 +239,10 @@ public struct SpellBarView: View {
 
                 HStack(spacing: 8) {
                     keyHint(key: "⏎", label: "Fix")
-                    keyHint(key: "Tab", label: "Cycle")
+                    keyHint(key: "⇧⏎", label: "Fix+Next")
+                    keyHint(key: "e", label: "Edit")
+                    keyHint(key: "i", label: "Ignore")
+                    keyHint(key: "a", label: "Learn")
                     keyHint(key: "n", label: "Next")
                     keyHint(key: "Esc", label: "Dismiss")
                 }
@@ -211,29 +288,122 @@ public struct SpellBarView: View {
         }
     }
 
-    private func cleanWordView(word: String) -> some View {
+    private func cleanWordView(word: String, isMisspelled: Bool) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "checkmark.circle.fill")
+            Image(systemName: isMisspelled ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
                 .font(.system(size: 14))
-                .foregroundStyle(Color.green)
+                .foregroundStyle(isMisspelled ? Color.orange : Color.green)
 
-            Text(word.isEmpty ? "No misspelled word found" : "“\(word)” — no suggestions found")
+            Text(word.isEmpty ? "No misspelled word found" : "“\(word)” — no suggestions")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(.white.opacity(0.9))
 
-            Button {
-                state.onNextMisspelled?()
-            } label: {
-                Text("Next (n)")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Color.indigo)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Color.indigo.opacity(0.18))
-                    .clipShape(Capsule())
+            if !word.isEmpty {
+                actionPill(title: "Edit (e)", isSelected: state.activeIndex == 0, unselectedFg: .white.opacity(0.85), unselectedBg: Color.white.opacity(0.08)) {
+                    state.startEditCurrent()
+                }
+                actionPill(title: "Ignore (i)", isSelected: state.activeIndex == 1, unselectedFg: .white.opacity(0.85), unselectedBg: Color.white.opacity(0.08)) {
+                    state.ignoreCurrent()
+                }
+                actionPill(title: "Learn (a)", isSelected: state.activeIndex == 2, unselectedFg: Color.green.opacity(0.9), unselectedBg: Color.green.opacity(0.14)) {
+                    state.learnCurrent()
+                }
+                actionPill(title: "Next (n)", isSelected: state.activeIndex == 3, unselectedFg: Color.indigo.opacity(0.95), unselectedBg: Color.indigo.opacity(0.16)) {
+                    state.onNextMisspelled?()
+                }
+            } else {
+                Button {
+                    state.onNextMisspelled?()
+                } label: {
+                    Text("Next (n)")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color.indigo)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.indigo.opacity(0.18))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
             }
-            .buttonStyle(.plain)
-            .focusable(false)
+
+            if isMisspelled {
+                keyHint(key: "Esc", label: "Dismiss")
+            }
+        }
+    }
+
+    private func actionPill(
+        title: String,
+        isSelected: Bool,
+        unselectedFg: Color,
+        unselectedBg: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10.5, weight: isSelected ? .bold : .semibold, design: .monospaced))
+                .foregroundStyle(isSelected ? Color.white : unselectedFg)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule()
+                        .fill(isSelected ? Color.indigo : unselectedBg)
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(isSelected ? Color.white.opacity(0.35) : Color.white.opacity(0.1), lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+    }
+
+    private func editingView(originalWord: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color.indigo)
+                        .frame(width: 6, height: 6)
+
+                    Text(originalWord)
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .strikethrough(true, color: Color.red.opacity(0.85))
+                        .foregroundStyle(Color.red.opacity(0.9))
+
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.45))
+
+                    Text("Replace with")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.75))
+                }
+
+                Spacer(minLength: 14)
+
+                HStack(spacing: 8) {
+                    keyHint(key: "⏎", label: "Fix")
+                    keyHint(key: "⇧⏎", label: "Fix+Next")
+                    keyHint(key: "Esc", label: "Cancel")
+                }
+            }
+
+            InlineEditField(
+                placeholder: "Type replacement…",
+                text: $state.editText,
+                onCommit: {
+                    state.onCommitCustomEdit?(state.editText, false)
+                },
+                onCommitAndAdvance: {
+                    state.onCommitCustomEdit?(state.editText, true)
+                },
+                onCancel: {
+                    state.onCancelEdit?()
+                }
+            )
+            .frame(minWidth: 280)
         }
     }
 
