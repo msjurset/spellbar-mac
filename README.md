@@ -100,6 +100,14 @@ Click the **SpellBar** menu bar icon (`Abc` with dotted underline) and check **L
 
 ---
 
+## Documentation & In-App Help
+
+- **[User Guide](docs/USER_GUIDE.md)** — Full reference manual covering shortcuts, caret restoration, grammar suggestions, per-app session ignore, and Gmail setup.
+- **[Cookbook](docs/COOKBOOK.md)** — Practical recipes for in-flow spot fixes, `⇧⏎` section sweeps, inline Edit (`e`), and batch auto-fix (`⌘⇧;`).
+- **In-App Help**: Click the SpellBar menu bar icon and choose **SpellBar Help…** (`⌘?`). Standard `NSApp.mainMenu` shortcuts are also exposed for shortcut inspectors like KeyCue (optional).
+
+---
+
 ## License
 
 MIT License — Copyright (c) 2026 Mark Sjurseth. See [LICENSE](LICENSE) for details.

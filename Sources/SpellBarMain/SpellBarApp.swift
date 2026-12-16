@@ -198,6 +198,7 @@ final class SpellBarController: NSObject {
         }
 
         setupStatusItem()
+        setupMainMenu()
         installCarbonEventHandler()
         registerPrimaryHotKeys()
 
@@ -236,6 +237,67 @@ final class SpellBarController: NSObject {
             }
         }
         rebuildMenu()
+    }
+
+    /// Standard main menu so macOS shortcut inspectors (including KeyCue) and standard Cmd+W/Cmd+Q/Cmd+? work cleanly.
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu(title: "SpellBar")
+        appMenu.addItem(withTitle: "Quit SpellBar", action: #selector(quitApp), keyEquivalent: "q").target = self
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        let spellMenuItem = NSMenuItem()
+        let spellMenu = NSMenu(title: "SpellBar")
+
+        let checkItem = NSMenuItem(title: "Check & Fix Misspelled Word", action: #selector(triggerFromMenu), keyEquivalent: ";")
+        checkItem.keyEquivalentModifierMask = [.command]
+        checkItem.target = self
+        spellMenu.addItem(checkItem)
+
+        let batchItem = NSMenuItem(title: "Batch Auto-Fix All Typos", action: #selector(triggerBatchFromMenu), keyEquivalent: ";")
+        batchItem.keyEquivalentModifierMask = [.command, .shift]
+        batchItem.target = self
+        spellMenu.addItem(batchItem)
+
+        spellMenu.addItem(.separator())
+
+        let nextItem = NSMenuItem(title: "Next Misspelled Word", action: #selector(triggerNextFromMenu), keyEquivalent: "'")
+        nextItem.keyEquivalentModifierMask = [.command]
+        nextItem.target = self
+        spellMenu.addItem(nextItem)
+
+        let closeItem = NSMenuItem(title: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        spellMenu.addItem(closeItem)
+
+        spellMenuItem.submenu = spellMenu
+        mainMenu.addItem(spellMenuItem)
+
+        let helpMenuItem = NSMenuItem()
+        let helpMenu = NSMenu(title: "Help")
+        let helpEntry = NSMenuItem(title: "SpellBar Help", action: #selector(openHelpWindow), keyEquivalent: "?")
+        helpEntry.target = self
+        helpMenu.addItem(helpEntry)
+        helpMenuItem.submenu = helpMenu
+        mainMenu.addItem(helpMenuItem)
+
+        NSApp.mainMenu = mainMenu
+        NSApp.helpMenu = helpMenu
+    }
+
+    @objc private func triggerNextFromMenu() {
+        skipToNextMisspelled()
     }
 
     @objc private func rebuildMenu() {
@@ -302,6 +364,10 @@ final class SpellBarController: NSObject {
         launchItem.state = LaunchAgentManager.isEnabled ? .on : .off
         menu.addItem(launchItem)
 
+        let helpItem = NSMenuItem(title: "SpellBar Help…", action: #selector(openHelpWindow), keyEquivalent: "?")
+        helpItem.target = self
+        menu.addItem(helpItem)
+
         menu.addItem(.separator())
 
         let quitItem = NSMenuItem(title: "Quit SpellBar", action: #selector(quitApp), keyEquivalent: "q")
@@ -335,6 +401,10 @@ final class SpellBarController: NSObject {
     @objc private func clearSessionIgnoredWords() {
         SpellEngine.shared.clearSessionIgnoredWords()
         rebuildMenu()
+    }
+
+    @objc private func openHelpWindow() {
+        SpellBarHelpWindowController.shared.show()
     }
 
     @objc private func quitApp() {
