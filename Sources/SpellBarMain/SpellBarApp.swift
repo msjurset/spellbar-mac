@@ -28,7 +28,8 @@ private let modalPassThroughKeyCodes: Set<Int> = [
     kVK_ANSI_K,
     kVK_ANSI_I,
     kVK_ANSI_A,
-    kVK_ANSI_E
+    kVK_ANSI_E,
+    kVK_ANSI_Slash
 ]
 
 private func modalKeySwallowTapCallback(
@@ -192,6 +193,9 @@ final class SpellBarController: NSObject {
         }
         state.onNextMisspelled = { [weak self] in
             self?.skipToNextMisspelled()
+        }
+        state.onOpenHelp = { [weak self] in
+            self?.openHelpFromPill()
         }
         state.onDismiss = { [weak self] in
             self?.dismissPill(collapseSelection: true)
@@ -407,6 +411,11 @@ final class SpellBarController: NSObject {
         SpellBarHelpWindowController.shared.show()
     }
 
+    private func openHelpFromPill() {
+        dismissPill(collapseSelection: true)
+        SpellBarHelpWindowController.shared.show()
+    }
+
     @objc private func quitApp() {
         NSApp.terminate(nil)
     }
@@ -510,7 +519,8 @@ final class SpellBarController: NSObject {
             (31, kVK_ANSI_KeypadEnter, shiftKey),
             (32, kVK_ANSI_I, 0),
             (33, kVK_ANSI_A, 0),
-            (34, kVK_ANSI_E, 0)
+            (34, kVK_ANSI_E, 0),
+            (35, kVK_ANSI_Slash, shiftKey)
         ]
 
         for (id, keyCode, mods) in bindings {
@@ -582,6 +592,8 @@ final class SpellBarController: NSObject {
             state.learnCurrent()
         case 34:
             state.startEditCurrent()
+        case 35:
+            state.onOpenHelp?()
         default:
             break
         }

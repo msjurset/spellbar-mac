@@ -35,6 +35,7 @@ public final class SpellBarState {
     public var onIgnoreWord: ((String) -> Void)?
     public var onLearnWord: ((String) -> Void)?
     public var onNextMisspelled: (() -> Void)?
+    public var onOpenHelp: (() -> Void)?
     public var onDismiss: (() -> Void)?
 
     public init() {}
@@ -244,7 +245,7 @@ public struct SpellBarView: View {
                     keyHint(key: "i", label: "Ignore")
                     keyHint(key: "a", label: "Learn")
                     keyHint(key: "n", label: "Next")
-                    keyHint(key: "Esc", label: "Dismiss")
+                    helpIconButton
                 }
             }
 
@@ -327,9 +328,7 @@ public struct SpellBarView: View {
                 .focusable(false)
             }
 
-            if isMisspelled {
-                keyHint(key: "Esc", label: "Dismiss")
-            }
+            helpIconButton
         }
     }
 
@@ -386,7 +385,7 @@ public struct SpellBarView: View {
                 HStack(spacing: 8) {
                     keyHint(key: "⏎", label: "Fix")
                     keyHint(key: "⇧⏎", label: "Fix+Next")
-                    keyHint(key: "Esc", label: "Cancel")
+                    helpIconButton
                 }
             }
 
@@ -456,7 +455,7 @@ public struct SpellBarView: View {
 
                         HStack(spacing: 8) {
                             keyHint(key: "⌘Z", label: "Undo")
-                            keyHint(key: "Esc", label: "Dismiss")
+                            helpIconButton
                         }
                     }
 
@@ -499,6 +498,22 @@ public struct SpellBarView: View {
                 }
             }
         }
+    }
+
+    private var helpIconButton: some View {
+        Button {
+            state.onOpenHelp?()
+        } label: {
+            Image(systemName: "questionmark")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(.white.opacity(0.65))
+                .frame(width: 17, height: 17)
+                .background(Color.white.opacity(0.10))
+                .clipShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .help("SpellBar Help (?)")
     }
 
     private func keyHint(key: String, label: String) -> some View {
