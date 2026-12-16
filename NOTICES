@@ -1,0 +1,7 @@
+SpellBar — Third-Party Notices
+
+SpellBar is licensed under the MIT License (see LICENSE).
+
+Third-Party Swift Packages:
+None. SpellBar is built exclusively using Apple's native macOS system frameworks
+(AppKit, SwiftUI, ApplicationServices, Carbon, Observation, and Foundation).

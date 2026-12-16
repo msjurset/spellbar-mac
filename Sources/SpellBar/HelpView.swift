@@ -93,7 +93,7 @@ public struct SpellBarHelpView: View {
             Divider()
 
             HStack {
-                Text("Tip: Stray keys are safely swallowed while the review pill is open.")
+                Text(Self.versionFooterText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -108,6 +108,11 @@ public struct SpellBarHelpView: View {
             .background(Color(NSColor.windowBackgroundColor))
         }
         .frame(width: 560, height: 600)
+    }
+
+    private static var versionFooterText: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        return "v\(version) · © 2026 Mark Sjurseth · MIT License"
     }
 
     @ViewBuilder
