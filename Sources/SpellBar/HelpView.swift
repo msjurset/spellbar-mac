@@ -142,6 +142,98 @@ public struct SpellBarHelpView: View {
 }
 
 @MainActor
+private final class ScrollableHelpWindow: NSWindow {
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, handleNavigationKey(event) {
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    private func handleNavigationKey(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // Let Command/Control/Option shortcuts (e.g. Cmd+W, Cmd+Q) pass through
+        if flags.contains(.command) || flags.contains(.control) || flags.contains(.option) {
+            return false
+        }
+
+        let isShift = flags.contains(.shift)
+        switch event.keyCode {
+        case 53, 12: // Esc, q
+            close()
+            return true
+        case 49: // Space (down) / Shift+Space (up)
+            scrollBy(pages: isShift ? -0.85 : 0.85)
+            return true
+        case 121: // Page Down
+            scrollBy(pages: 0.85)
+            return true
+        case 116: // Page Up
+            scrollBy(pages: -0.85)
+            return true
+        case 38, 125: // j, Down Arrow
+            scrollBy(points: 36)
+            return true
+        case 40, 126: // k, Up Arrow
+            scrollBy(points: -36)
+            return true
+        case 115: // Home
+            scrollToEdge(top: true)
+            return true
+        case 119: // End
+            scrollToEdge(top: false)
+            return true
+        case 5: // g (top) / G (bottom)
+            scrollToEdge(top: !isShift)
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func findScrollView(in view: NSView?) -> NSScrollView? {
+        guard let view else { return nil }
+        if let sv = view as? NSScrollView { return sv }
+        for sub in view.subviews {
+            if let found = findScrollView(in: sub) { return found }
+        }
+        return nil
+    }
+
+    private func scrollBy(pages: CGFloat) {
+        guard let sv = findScrollView(in: contentView) else { return }
+        let pageHeight = sv.contentView.bounds.height
+        scrollBy(points: pageHeight * pages)
+    }
+
+    private func scrollBy(points delta: CGFloat) {
+        guard let sv = findScrollView(in: contentView),
+              let doc = sv.documentView else { return }
+        let clip = sv.contentView
+        let maxY = max(0, doc.bounds.height - clip.bounds.height)
+        let signedDelta = doc.isFlipped ? delta : -delta
+        let targetY = min(max(0, clip.bounds.origin.y + signedDelta), maxY)
+        clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: targetY))
+        sv.reflectScrolledClipView(clip)
+    }
+
+    private func scrollToEdge(top: Bool) {
+        guard let sv = findScrollView(in: contentView),
+              let doc = sv.documentView else { return }
+        let clip = sv.contentView
+        let maxY = max(0, doc.bounds.height - clip.bounds.height)
+        let targetY: CGFloat
+        if doc.isFlipped {
+            targetY = top ? 0 : maxY
+        } else {
+            targetY = top ? maxY : 0
+        }
+        clip.scroll(to: NSPoint(x: clip.bounds.origin.x, y: targetY))
+        sv.reflectScrolledClipView(clip)
+    }
+}
+
+@MainActor
 public final class SpellBarHelpWindowController {
     public static let shared = SpellBarHelpWindowController()
     private var window: NSWindow?
@@ -153,7 +245,7 @@ public final class SpellBarHelpWindowController {
             return
         }
 
-        let win = NSWindow(
+        let win = ScrollableHelpWindow(
             contentRect: NSRect(x: 0, y: 0, width: 560, height: 600),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
